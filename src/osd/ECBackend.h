@@ -216,6 +216,36 @@ private:
     }
   }
 
+public:
+  // Enhanced validation structures and methods
+  struct ValidationResult {
+    ceph::buffer::list data;
+    std::set<int> used_shards;
+    uint32_t primary_checksum;    // CRC32 of the data
+    uint32_t verify_checksum;     // SHA1 prefix for verification
+    std::string data_hash;        // First 16 bytes for direct comparison
+    
+    ValidationResult() : primary_checksum(0), verify_checksum(0) {}
+    
+    bool matches_data(const ValidationResult& other) const {
+      return data_hash == other.data_hash && verify_checksum == other.verify_checksum;
+    }
+  };
+
+  int try_all_combinations_validation(
+    const hobject_t &hoid,
+    const std::map<int, ceph::buffer::list> &all_shards,
+    const std::set<int> &want,
+    uint32_t expected_checksum,
+    ceph::buffer::list *best_result);
+
+  // Extract selection logic for testing - make static so it can be tested without instance
+  static const std::vector<ValidationResult>* select_best_validation_group(
+    const std::map<std::string, std::vector<ValidationResult>>& data_groups,
+    uint32_t expected_checksum,
+    size_t& out_frequency,
+    bool& out_found_expected);
+
   /**
    * Recovery
    *

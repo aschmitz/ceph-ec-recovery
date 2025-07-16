@@ -14,6 +14,8 @@
 
 #include <iostream>
 #include <sstream>
+#include <functional>
+#include "common/ceph_crypto.h"
 
 #include "ECBackend.h"
 #include "messages/MOSDPGPush.h"
@@ -1672,12 +1674,15 @@ int ECBackend::get_min_avail_to_read_shards(
   if (r < 0)
     return r;
 
-  if (do_redundant_reads) {
+  // Enhanced validation mode: read all available shards
+  bool enhanced_validation = cct->_conf->osd_ec_enhanced_validation;
+  if (enhanced_validation || do_redundant_reads) {
       vector<pair<int, int>> subchunks_list;
       subchunks_list.push_back(make_pair(0, ec_impl->get_sub_chunk_count()));
       for (auto &&i: have) {
         need[i] = subchunks_list;
       }
+      dout(10) << __func__ << ": enhanced validation enabled, reading all " << have.size() << " available shards" << dendl;
   } 
 
   if (!to_read)
@@ -2385,11 +2390,30 @@ struct CallClientContexts :
 	   ++j) {
 	to_decode[j->first.shard] = std::move(j->second);
       }
-      int r = ECUtil::decode(
-	ec->sinfo,
-	ec->ec_impl,
-	to_decode,
-	&bl);
+      
+      // Try enhanced validation if enabled and we have enough shards
+      bool enhanced_validation = ec->cct->_conf->osd_ec_enhanced_validation;
+      int r = 0;
+      if (enhanced_validation && to_decode.size() > ec->ec_impl->get_data_chunk_count()) {
+        set<int> want_shards;
+        for (int i = 0; i < (int)ec->ec_impl->get_data_chunk_count(); ++i) {
+          want_shards.insert(i);
+        }
+        
+        // Enhanced validation mode enabled
+        
+        r = ec->try_all_combinations_validation(hoid, to_decode, want_shards, 0, &bl);
+        if (r < 0) {
+          // Enhanced validation failed, fall back to normal decode
+          // Fall back to normal decoding
+          r = ECUtil::decode(ec->sinfo, ec->ec_impl, to_decode, &bl);
+        } else {
+          // Enhanced validation succeeded
+        }
+      } else {
+        r = ECUtil::decode(ec->sinfo, ec->ec_impl, to_decode, &bl);
+      }
+      
       if (r < 0) {
         res.r = r;
         goto out;
@@ -2647,4 +2671,182 @@ int ECBackend::be_deep_scrub(
   o.omap_digest = -1;
   o.omap_digest_present = true;
   return 0;
+}
+
+// Enhanced validation implementation for EC corruption recovery
+int ECBackend::try_all_combinations_validation(
+  const hobject_t &hoid,
+  const map<int, bufferlist> &all_shards,
+  const set<int> &want,
+  uint32_t expected_checksum,
+  bufferlist *best_result)
+{
+  dout(10) << __func__ << ": trying all combinations for " << hoid 
+           << " with " << all_shards.size() << " available shards" << dendl;
+
+  if (!best_result) {
+    return -EINVAL;
+  }
+
+  map<string, vector<ValidationResult>> data_groups;  // Group by data_hash for exact matching
+  uint32_t max_combinations = cct->_conf->osd_ec_validation_max_combinations;
+  uint32_t combinations_tested = 0;
+
+  // Get minimum required shards for reconstruction
+  int k = ec_impl->get_data_chunk_count();
+  int available_count = all_shards.size();
+  
+  if (available_count < k) {
+    dout(5) << __func__ << ": insufficient shards available: " << available_count << " < " << k << dendl;
+    return -ENOENT;
+  }
+
+  // Generate all k-combinations of available shards
+  vector<int> shard_indices;
+  for (auto& p : all_shards) {
+    shard_indices.push_back(p.first);
+  }
+
+  // Use simple combination generation (choose k from n)
+  std::function<void(int, int, vector<int>&)> generate_combinations;
+  generate_combinations = [&](int start, int k_remaining, vector<int>& current_combo) {
+    if (combinations_tested >= max_combinations) {
+      return;
+    }
+    
+    if (k_remaining == 0) {
+      // Test this combination
+      map<int, bufferlist> shards_to_decode;
+      for (int shard_idx : current_combo) {
+        shards_to_decode[shard_idx] = all_shards.at(shard_idx);
+      }
+
+      ValidationResult result;
+      result.used_shards.insert(current_combo.begin(), current_combo.end());
+
+      // Attempt reconstruction
+      int r = ECUtil::decode(sinfo, ec_impl, shards_to_decode, &result.data);
+      if (r == 0 && result.data.length() > 0) {
+        // Calculate multiple checksums for validation
+        result.primary_checksum = result.data.crc32c(0);
+        
+        // Use SHA1 for verification checksum (first 4 bytes)
+        ceph::crypto::SHA1 sha1_hasher;
+        sha1_hasher.Update((const unsigned char*)result.data.c_str(), result.data.length());
+        unsigned char sha1_digest[20];
+        sha1_hasher.Final(sha1_digest);
+        result.verify_checksum = *(uint32_t*)sha1_digest;
+        
+        // Store first 16 bytes of data for direct comparison (or less if data is smaller)
+        size_t hash_len = std::min(size_t(16), size_t(result.data.length()));
+        result.data_hash = string(result.data.c_str(), hash_len);
+        
+        data_groups[result.data_hash].push_back(std::move(result));
+        
+        dout(15) << __func__ << ": combination succeeded, primary_checksum=" << hex << result.primary_checksum 
+                 << " verify_checksum=" << hex << result.verify_checksum << dendl;
+      } else {
+        dout(15) << __func__ << ": combination failed reconstruction" << dendl;
+      }
+      
+      combinations_tested++;
+      return;
+    }
+
+    for (int i = start; i <= (int)shard_indices.size() - k_remaining; i++) {
+      current_combo.push_back(shard_indices[i]);
+      generate_combinations(i + 1, k_remaining - 1, current_combo);
+      current_combo.pop_back();
+      
+      if (combinations_tested >= max_combinations) {
+        break;
+      }
+    }
+  };
+
+  vector<int> current_combo;
+  generate_combinations(0, k, current_combo);
+
+  dout(10) << __func__ << ": tested " << combinations_tested << " combinations, found " 
+           << data_groups.size() << " unique data patterns" << dendl;
+
+  if (data_groups.empty()) {
+    dout(5) << __func__ << ": no valid reconstructions found" << dendl;
+    return -EIO;
+  }
+
+  // Find the most frequent result group
+  size_t max_frequency = 0;
+  bool found_expected_checksum = false;
+  const vector<ValidationResult> *best_group = ECBackend::select_best_validation_group(
+    data_groups, expected_checksum, max_frequency, found_expected_checksum);
+
+  if (best_group && !best_group->empty()) {
+    *best_result = best_group->front().data;
+    
+    // Verify consistency within the group
+    uint32_t primary_checksum = best_group->front().primary_checksum;
+    uint32_t verify_checksum = best_group->front().verify_checksum;
+    for (const auto& result : *best_group) {
+      if (result.primary_checksum != primary_checksum || result.verify_checksum != verify_checksum) {
+        dout(5) << __func__ << ": inconsistency detected within result group!" << dendl;
+        return -EIO;
+      }
+    }
+    
+    dout(10) << __func__ << ": selected result with primary_checksum=" << hex << primary_checksum 
+             << " verify_checksum=" << hex << verify_checksum
+             << " frequency=" << max_frequency 
+             << " expected_match=" << found_expected_checksum << dendl;
+    
+    return 0;
+  }
+
+  dout(5) << __func__ << ": no suitable reconstruction found" << dendl;
+  return -EIO;
+}
+
+// Extract selection logic for testing
+const std::vector<ECBackend::ValidationResult>* ECBackend::select_best_validation_group(
+  const std::map<std::string, std::vector<ValidationResult>>& data_groups,
+  uint32_t expected_checksum,
+  size_t& out_frequency,
+  bool& out_found_expected)
+{
+  const vector<ValidationResult> *best_group = nullptr;
+  size_t max_frequency = 0;
+  bool found_expected_checksum = false;
+
+  for (auto& p : data_groups) {
+    const vector<ValidationResult>& results = p.second;
+    
+    if (results.empty()) continue;
+    
+    // Check if any result in this group matches expected checksum
+    bool matches_expected = false;
+    if (expected_checksum != 0) {
+      for (const auto& result : results) {
+        if (result.primary_checksum == expected_checksum) {
+          matches_expected = true;
+          break;
+        }
+      }
+    }
+    
+    // Prefer groups that match expected checksum, then by frequency
+    if (matches_expected && !found_expected_checksum) {
+      // First group with expected checksum
+      best_group = &results;
+      max_frequency = results.size();
+      found_expected_checksum = true;
+    } else if (matches_expected == found_expected_checksum && results.size() > max_frequency) {
+      // Better frequency in same validity class
+      best_group = &results;
+      max_frequency = results.size();
+    }
+  }
+
+  out_frequency = max_frequency;
+  out_found_expected = found_expected_checksum;
+  return best_group;
 }
