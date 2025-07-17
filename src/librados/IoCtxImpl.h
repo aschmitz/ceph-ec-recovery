@@ -132,6 +132,7 @@ struct librados::IoCtxImpl {
   int writesame(const object_t& oid, bufferlist& bl,
 		size_t write_len, uint64_t offset);
   int read(const object_t& oid, bufferlist& bl, size_t len, uint64_t off);
+  int read_target_osd(const object_t& oid, bufferlist& bl, size_t len, uint64_t off, int target_osd);
   int mapext(const object_t& oid, uint64_t off, size_t len,
 	     std::map<uint64_t,uint64_t>& m);
   int sparse_read(const object_t& oid, std::map<uint64_t,uint64_t>& m,
@@ -156,6 +157,7 @@ struct librados::IoCtxImpl {
 
   int operate(const object_t& oid, ::ObjectOperation *o, ceph::real_time *pmtime, int flags=0);
   int operate_read(const object_t& oid, ::ObjectOperation *o, bufferlist *pbl, int flags=0);
+  int operate_read_target_osd(const object_t& oid, ::ObjectOperation *o, bufferlist *pbl, int flags, int target_osd);
   int aio_operate(const object_t& oid, ::ObjectOperation *o,
 		  AioCompletionImpl *c, const SnapContext& snap_context,
 		  const ceph::real_time *pmtime, int flags,

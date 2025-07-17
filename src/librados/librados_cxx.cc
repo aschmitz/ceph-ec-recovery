@@ -1271,6 +1271,12 @@ int librados::IoCtx::read(const std::string& oid, bufferlist& bl, size_t len, ui
   return io_ctx_impl->read(obj, bl, len, off);
 }
 
+int librados::IoCtx::read_target_osd(const std::string& oid, bufferlist& bl, size_t len, uint64_t off, int target_osd)
+{
+  object_t obj(oid);
+  return io_ctx_impl->read_target_osd(obj, bl, len, off, target_osd);
+}
+
 int librados::IoCtx::checksum(const std::string& oid,
 			      rados_checksum_type_t type,
 			      const bufferlist &init_value_bl, size_t len,
@@ -1539,6 +1545,14 @@ int librados::IoCtx::operate(const std::string& oid, librados::ObjectReadOperati
   if (unlikely(!o->impl))
     return -EINVAL;
   return io_ctx_impl->operate_read(obj, &o->impl->o, pbl, translate_flags(flags));
+}
+
+int librados::IoCtx::operate_target_osd(const std::string& oid, librados::ObjectReadOperation *o, bufferlist *pbl, int flags, int target_osd)
+{
+  object_t obj(oid);
+  if (unlikely(!o->impl))
+    return -EINVAL;
+  return io_ctx_impl->operate_read_target_osd(obj, &o->impl->o, pbl, translate_flags(flags), target_osd);
 }
 
 int librados::IoCtx::aio_operate(const std::string& oid, AioCompletion *c,

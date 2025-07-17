@@ -850,6 +850,23 @@ inline namespace v14_2_0 {
     int writesame(const std::string& oid, bufferlist& bl,
 		  size_t write_len, uint64_t off);
     int read(const std::string& oid, bufferlist& bl, size_t len, uint64_t off);
+    
+    /**
+     * read object, targeting specific OSD
+     *
+     * This method allows targeting a specific OSD for read operations.
+     * The OSD must be up and accessible, and the request will be forwarded
+     * to the correct OSD if the target OSD is not part of the acting set.
+     *
+     * @param oid the object to read
+     * @param bl the buffer to read into
+     * @param len the number of bytes to read
+     * @param off the offset in the object to start reading from
+     * @param target_osd the OSD to target for this read operation
+     * @returns number of bytes read on success, negative error code on failure
+     */
+    int read_target_osd(const std::string& oid, bufferlist& bl, size_t len, uint64_t off, int target_osd);
+    
     int checksum(const std::string& o, rados_checksum_type_t type,
 		 const bufferlist &init_value_bl, size_t len, uint64_t off,
 		 size_t chunk_size, bufferlist *pbl);
@@ -1168,6 +1185,22 @@ inline namespace v14_2_0 {
     int operate(const std::string& oid, ObjectWriteOperation *op, int flags);
     int operate(const std::string& oid, ObjectReadOperation *op, bufferlist *pbl);
     int operate(const std::string& oid, ObjectReadOperation *op, bufferlist *pbl, int flags);
+    
+    /**
+     * operate on object, targeting specific OSD
+     *
+     * This method allows targeting a specific OSD for read operations.
+     * The OSD must be up and accessible, and the request will be forwarded
+     * to the correct OSD if the target OSD is not part of the acting set.
+     *
+     * @param oid the object to operate on
+     * @param op the read operation to perform
+     * @param pbl the buffer to read into
+     * @param flags operation flags
+     * @param target_osd the OSD to target for this operation
+     * @returns 0 on success, negative error code on failure
+     */
+    int operate_target_osd(const std::string& oid, ObjectReadOperation *op, bufferlist *pbl, int flags, int target_osd);
     int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op);
     int aio_operate(const std::string& oid, AioCompletion *c, ObjectWriteOperation *op, int flags);
     /**

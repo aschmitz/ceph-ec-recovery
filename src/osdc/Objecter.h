@@ -1799,6 +1799,7 @@ public:
 
     bool used_replica = false;
     bool paused = false;
+    bool manual_osd_target = false;  ///< true if osd was manually set and should not be recalculated
 
     int osd = -1;      ///< the final target osd, or -1
 

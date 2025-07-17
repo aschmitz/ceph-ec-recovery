@@ -226,6 +226,8 @@ void usage(ostream& out)
 "        Use with cp to specify the locator of the new object\n"
 "   --target-nspace\n"
 "        Use with cp to specify the namespace of the new object\n"
+"   --target-osd\n"
+"        Target a specific OSD for read operations (use with get command)\n"
 #ifdef WITH_LIBRADOSSTRIPER
 "   --striper\n"
 "        Use radostriper interface rather than pure rados\n"
@@ -289,6 +291,20 @@ int read([[maybe_unused]] IoCtx& io_ctx, const std::string& oid, buffer::list& o
 #endif
 
   return io_ctx.read(oid, out_data, op_size, offset);
+}
+
+int read([[maybe_unused]] IoCtx& io_ctx, const std::string& oid, buffer::list& out_data, const unsigned op_size, const uint64_t offset, [[maybe_unused]] const bool use_striper, int target_osd)
+{
+#ifdef WITH_LIBRADOSSTRIPER
+  if (use_striper)
+    return striper().read(oid, &out_data, op_size, offset);
+#endif
+
+  if (target_osd >= 0) {
+    return io_ctx.read_target_osd(oid, out_data, op_size, offset, target_osd);
+  } else {
+    return io_ctx.read(oid, out_data, op_size, offset);
+  }
 }
 
 int write([[maybe_unused]] IoCtx& io_ctx, const std::string& oid, buffer::list& indata, const uint64_t count, const uint64_t offset, [[maybe_unused]] const bool use_striper)
@@ -482,7 +498,7 @@ static int dump_data(std::string const &filename, bufferlist const &data)
 }
 
 
-static int do_get(IoCtx& io_ctx, const std::string& oid, const char *outfile, unsigned op_size, [[maybe_unused]] const bool use_striper)
+static int do_get(IoCtx& io_ctx, const std::string& oid, const char *outfile, unsigned op_size, [[maybe_unused]] const bool use_striper, int target_osd = -1)
 {
   int fd;
   if (strcmp(outfile, "-") == 0) {
@@ -501,7 +517,11 @@ static int do_get(IoCtx& io_ctx, const std::string& oid, const char *outfile, un
   while (true) {
     bufferlist outdata;
 
-    ret = detail::read(io_ctx, oid, outdata, op_size, offset, use_striper);
+    if (target_osd >= 0) {
+      ret = detail::read(io_ctx, oid, outdata, op_size, offset, use_striper, target_osd);
+    } else {
+      ret = detail::read(io_ctx, oid, outdata, op_size, offset, use_striper);
+    }
     if (ret <= 0) {
       goto out;
     }
@@ -1890,6 +1910,7 @@ static int rados_tool_common(const std::map < std::string, std::string > &opts,
   bool with_clones = false;
   const char *snapname = NULL;
   snap_t snapid = CEPH_NOSNAP;
+  int target_osd = -1;
   std::map<std::string, std::string>::const_iterator i;
 
   uint64_t offset_align = 0;
@@ -1944,6 +1965,10 @@ static int rados_tool_common(const std::map < std::string, std::string > &opts,
   i = opts.find("target_nspace");
   if (i != opts.end()) {
     target_nspace = i->second;
+  }
+  i = opts.find("target_osd");
+  if (i != opts.end()) {
+    target_osd = atoi(i->second.c_str());
   }
   i = opts.find("concurrent-ios");
   if (i != opts.end()) {
@@ -2623,7 +2648,7 @@ static int rados_tool_common(const std::map < std::string, std::string > &opts,
       obj_name = nargs[1];
       out_filename = nargs[2];
     }
-    ret = do_get(io_ctx, *obj_name, out_filename, op_size, use_striper);
+    ret = do_get(io_ctx, *obj_name, out_filename, op_size, use_striper, target_osd);
     if (ret < 0) {
       cerr << "error getting " << pool_name << "/" << prettify(*obj_name) << ": " << cpp_strerror(ret) << std::endl;
       return 1;
@@ -4124,6 +4149,8 @@ int main(int argc, const char **argv)
       opts["target_locator"] = val;
     } else if (ceph_argparse_witharg(args, i, &val, "--target-nspace" , (char *)NULL)) {
       opts["target_nspace"] = val;
+    } else if (ceph_argparse_witharg(args, i, &val, "--target-osd", (char *)NULL)) {
+      opts["target_osd"] = val;
 #ifdef WITH_LIBRADOSSTRIPER
     } else if (ceph_argparse_flag(args, i, "--striper" , (char *)NULL)) {
       opts["striper"] = "true";

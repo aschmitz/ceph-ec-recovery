@@ -2789,6 +2789,8 @@ int Objecter::_calc_target(op_target_t *t, Connection *con, bool any_change)
     return RECALC_OP_TARGET_POOL_DNE;
   }
 
+  bool manual_osd_target = t->manual_osd_target;
+
   if (pi->has_flag(pg_pool_t::FLAG_EIO)) {
     return RECALC_OP_TARGET_POOL_EIO;
   }
@@ -2951,7 +2953,10 @@ int Objecter::_calc_target(op_target_t *t, Connection *con, bool any_change)
 		   << " acting " << t->acting
 		   << " primary " << acting_primary << dendl;
     t->used_replica = false;
-    if ((t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
+    if (manual_osd_target) {
+      ldout(cct, 20) << __func__ << " using manual target osd " << t->osd << dendl;
+      // Keep the manually set OSD, don't override it
+    } else if ((t->flags & (CEPH_OSD_FLAG_BALANCE_READS |
                      CEPH_OSD_FLAG_LOCALIZE_READS)) &&
         !is_write && pi->is_replicated() && t->acting.size() > 1) {
       int osd;

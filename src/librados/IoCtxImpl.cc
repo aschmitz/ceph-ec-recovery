@@ -716,6 +716,48 @@ int librados::IoCtxImpl::operate_read(const object_t& oid,
   return r;
 }
 
+int librados::IoCtxImpl::operate_read_target_osd(const object_t& oid,
+                                                 ::ObjectOperation *o,
+                                                 bufferlist *pbl,
+                                                 int flags, int target_osd)
+{
+  if (!o->size())
+    return 0;
+
+  ceph::mutex mylock = ceph::make_mutex("IoCtxImpl::operate_read_target_osd::mylock");
+  ceph::condition_variable cond;
+  bool done;
+  int r;
+  version_t ver;
+
+  Context *onack = new C_SafeCond(mylock, cond, &done, &r);
+
+  int op = o->ops[0].op.op;
+  ldout(client->cct, 10) << ceph_osd_op_name(op) << " oid=" << oid << " nspace=" << oloc.nspace << " target_osd=" << target_osd << dendl;
+  Objecter::Op *objecter_op = objecter->prepare_read_op(
+    oid, oloc,
+    *o, snap_seq, pbl,
+    flags | extra_op_flags,
+    onack, &ver);
+  
+  // Set the target OSD in the operation
+  objecter_op->target.osd = target_osd;
+  objecter_op->target.manual_osd_target = true;
+  
+  objecter->op_submit(objecter_op);
+
+  {
+    std::unique_lock l{mylock};
+    cond.wait(l, [&done] { return done; });
+  }
+  ldout(client->cct, 10) << "Objecter returned from "
+	<< ceph_osd_op_name(op) << " r=" << r << dendl;
+
+  set_sync_op_version(ver);
+
+  return r;
+}
+
 int librados::IoCtxImpl::aio_operate_read(const object_t &oid,
 					  ::ObjectOperation *o,
 					  AioCompletionImpl *c,
@@ -1373,6 +1415,28 @@ int librados::IoCtxImpl::read(const object_t& oid,
   prepare_assert_ops(&rd);
   rd.read(off, len, &bl, NULL, NULL);
   int r = operate_read(oid, &rd, &bl);
+  if (r < 0)
+    return r;
+
+  if (bl.length() < len) {
+    ldout(client->cct, 10) << "Returned length " << bl.length()
+	     << " less than original length "<< len << dendl;
+  }
+
+  return bl.length();
+}
+
+int librados::IoCtxImpl::read_target_osd(const object_t& oid,
+                                         bufferlist& bl, size_t len, uint64_t off, int target_osd)
+{
+  if (len > (size_t) INT_MAX)
+    return -EDOM;
+  OID_EVENT_TRACE(oid.name.c_str(), "RADOS_READ_OP_BEGIN");
+
+  ::ObjectOperation rd;
+  prepare_assert_ops(&rd);
+  rd.read(off, len, &bl, NULL, NULL);
+  int r = operate_read_target_osd(oid, &rd, &bl, 0, target_osd);
   if (r < 0)
     return r;
 
