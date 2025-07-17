@@ -221,15 +221,8 @@ public:
   struct ValidationResult {
     ceph::buffer::list data;
     std::set<int> used_shards;
-    uint32_t primary_checksum;    // CRC32 of the data
-    uint32_t verify_checksum;     // SHA1 prefix for verification
-    std::string data_hash;        // First 16 bytes for direct comparison
     
-    ValidationResult() : primary_checksum(0), verify_checksum(0) {}
-    
-    bool matches_data(const ValidationResult& other) const {
-      return data_hash == other.data_hash && verify_checksum == other.verify_checksum;
-    }
+    ValidationResult() {}
   };
 
   int try_all_combinations_validation(

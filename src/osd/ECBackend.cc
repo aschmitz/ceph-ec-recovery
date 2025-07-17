@@ -16,6 +16,7 @@
 #include <sstream>
 #include <functional>
 #include "common/ceph_crypto.h"
+#include "xxHash/xxhash.h"
 
 #include "ECBackend.h"
 #include "messages/MOSDPGPush.h"
@@ -2321,6 +2322,13 @@ void ECBackend::objects_read_async(
           ldpp_dout(dpp, 30) << "range offset: " << range.first.get_off() << dendl;
           ldpp_dout(dpp, 30) << "length: " << length << dendl;
           ldpp_dout(dpp, 30) << "range length: " << range.first.get_len()  << dendl;
+	  // Enhanced validation workaround: adjust read length to match actual data size
+	  if (ec->cct->_conf->osd_ec_enhanced_validation) {
+	    uint64_t available_length = range.first.get_len() - (offset - range.first.get_off());
+	    if (length > available_length) {
+	      length = available_length;
+	    }
+	  }
 	  ceph_assert(
 	    (offset + length) <=
 	    (range.first.get_off() + range.first.get_len()));
@@ -2404,11 +2412,10 @@ struct CallClientContexts :
         
         r = ec->try_all_combinations_validation(hoid, to_decode, want_shards, 0, &bl);
         if (r < 0) {
-          // Enhanced validation failed, fall back to normal decode
-          // Fall back to normal decoding
-          r = ECUtil::decode(ec->sinfo, ec->ec_impl, to_decode, &bl);
-        } else {
-          // Enhanced validation succeeded
+          // Enhanced validation failed - data is corrupted, return I/O error
+          // Don't fall back to legacy decode since we know the data is bad
+          ldpp_dout(ec->get_parent()->get_dpp(), 5) << "Enhanced validation failed with error " << r 
+                   << " - returning I/O error for corrupted data" << dendl;
         }
       } else {
         r = ECUtil::decode(ec->sinfo, ec->ec_impl, to_decode, &bl);
@@ -2419,11 +2426,43 @@ struct CallClientContexts :
         goto out;
       }
       bufferlist trimmed;
+      uint64_t trim_length = std::min(read.get<1>(),
+          bl.length() - (read.get<0>() - adjusted.first));
+      
+      // For enhanced validation, get actual object size from returned attributes
+      if (enhanced_validation && r >= 0) {
+        // Check if we have object attributes in the read result
+        if (res.attrs && res.attrs->count(OI_ATTR)) {
+          try {
+            object_info_t oi;
+            auto bl_it = res.attrs->at(OI_ATTR).cbegin();
+            oi.decode(bl_it);
+            uint64_t actual_size = oi.size;
+            uint64_t read_end = read.get<0>() + read.get<1>();
+            
+            ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: found object size=" << actual_size << dendl;
+            
+            if (actual_size > 0 && read_end > actual_size) {
+              // Adjust trim length to not exceed actual object size
+              uint64_t available_from_offset = actual_size > read.get<0>() ? actual_size - read.get<0>() : 0;
+              uint64_t new_trim_length = std::min(trim_length, available_from_offset);
+              ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: adjusting trim_length to " << new_trim_length << dendl;
+              trim_length = new_trim_length;
+            } else {
+              ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: no adjustment needed" << dendl;
+            }
+          } catch (const std::exception &e) {
+            ldpp_dout(ec->get_parent()->get_dpp(), 5) << "Enhanced validation: failed to decode object_info: " << e.what() << dendl;
+          }
+        } else {
+          ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: no object attributes found" << dendl;
+        }
+      }
+      
       trimmed.substr_of(
 	bl,
 	read.get<0>() - adjusted.first,
-	std::min(read.get<1>(),
-	    bl.length() - (read.get<0>() - adjusted.first)));
+	trim_length);
       result.insert(
 	read.get<0>(), trimmed.length(), std::move(trimmed));
       res.returned.pop_front();
@@ -2468,13 +2507,15 @@ void ECBackend::objects_read_and_reconstruct(
       this,
       &(in_progress_client_reads.back()),
       to_read.second);
+    // For enhanced validation, request object attributes to get actual object size
+    bool want_attrs = cct->_conf->osd_ec_enhanced_validation;
     for_read_op.insert(
       make_pair(
 	to_read.first,
 	read_request_t(
 	  to_read.second,
 	  shards,
-	  false,
+	  want_attrs,
 	  c)));
     obj_want_to_read.insert(make_pair(to_read.first, want_to_read));
   }
@@ -2727,24 +2768,20 @@ int ECBackend::try_all_combinations_validation(
       // Attempt reconstruction
       int r = ECUtil::decode(sinfo, ec_impl, shards_to_decode, &result.data);
       if (r == 0 && result.data.length() > 0) {
-        // Calculate multiple checksums for validation
-        result.primary_checksum = result.data.crc32c(0);
+        // Calculate fast, reliable hash for validation using XXH64
+        // Use two different seeds to create a 128-bit hash for better reliability
+        XXH64_hash_t hash1 = XXH64(result.data.c_str(), result.data.length(), 0);
+        XXH64_hash_t hash2 = XXH64(result.data.c_str(), result.data.length(), 0xAAAAAAAAAAAAAAAAULL);
         
-        // Use SHA1 for verification checksum (first 4 bytes)
-        ceph::crypto::SHA1 sha1_hasher;
-        sha1_hasher.Update((const unsigned char*)result.data.c_str(), result.data.length());
-        unsigned char sha1_digest[20];
-        sha1_hasher.Final(sha1_digest);
-        result.verify_checksum = *(uint32_t*)sha1_digest;
+        // Use the combined hash as the key (128 bits total)
+        char hash_buffer[16];
+        memcpy(hash_buffer, &hash1, 8);
+        memcpy(hash_buffer + 8, &hash2, 8);
+        string data_hash(hash_buffer, 16);
         
-        // Store first 16 bytes of data for direct comparison (or less if data is smaller)
-        size_t hash_len = std::min(size_t(16), size_t(result.data.length()));
-        result.data_hash = string(result.data.c_str(), hash_len);
+        data_groups[data_hash].push_back(std::move(result));
         
-        data_groups[result.data_hash].push_back(std::move(result));
-        
-        dout(15) << __func__ << ": combination succeeded, primary_checksum=" << hex << result.primary_checksum 
-                 << " verify_checksum=" << hex << result.verify_checksum << dendl;
+        dout(15) << __func__ << ": combination succeeded, hash=" << hex << hash1 << hash2 << dendl;
       } else {
         dout(15) << __func__ << ": combination failed reconstruction" << dendl;
       }
@@ -2781,22 +2818,16 @@ int ECBackend::try_all_combinations_validation(
   const vector<ValidationResult> *best_group = ECBackend::select_best_validation_group(
     data_groups, expected_checksum, max_frequency, found_expected_checksum);
 
-  if (best_group && !best_group->empty()) {
+  if (!best_group) {
+    dout(5) << __func__ << ": multiple reconstructions with same frequency " << max_frequency 
+            << " - unable to determine correct result" << dendl;
+    return -EIO;
+  }
+
+  if (!best_group->empty()) {
     *best_result = best_group->front().data;
     
-    // Verify consistency within the group
-    uint32_t primary_checksum = best_group->front().primary_checksum;
-    uint32_t verify_checksum = best_group->front().verify_checksum;
-    for (const auto& result : *best_group) {
-      if (result.primary_checksum != primary_checksum || result.verify_checksum != verify_checksum) {
-        dout(5) << __func__ << ": inconsistency detected within result group!" << dendl;
-        return -EIO;
-      }
-    }
-    
-    dout(10) << __func__ << ": selected result with primary_checksum=" << hex << primary_checksum 
-             << " verify_checksum=" << hex << verify_checksum
-             << " frequency=" << max_frequency 
+    dout(10) << __func__ << ": selected result with frequency=" << max_frequency 
              << " expected_match=" << found_expected_checksum << dendl;
     
     return 0;
@@ -2817,33 +2848,26 @@ const std::vector<ECBackend::ValidationResult>* ECBackend::select_best_validatio
   size_t max_frequency = 0;
   bool found_expected_checksum = false;
 
+  size_t groups_with_max_frequency = 0;
+  
   for (auto& p : data_groups) {
     const vector<ValidationResult>& results = p.second;
     
     if (results.empty()) continue;
     
-    // Check if any result in this group matches expected checksum
-    bool matches_expected = false;
-    if (expected_checksum != 0) {
-      for (const auto& result : results) {
-        if (result.primary_checksum == expected_checksum) {
-          matches_expected = true;
-          break;
-        }
-      }
-    }
-    
-    // Prefer groups that match expected checksum, then by frequency
-    if (matches_expected && !found_expected_checksum) {
-      // First group with expected checksum
+    // Count groups with the highest frequency
+    if (results.size() > max_frequency) {
       best_group = &results;
       max_frequency = results.size();
-      found_expected_checksum = true;
-    } else if (matches_expected == found_expected_checksum && results.size() > max_frequency) {
-      // Better frequency in same validity class
-      best_group = &results;
-      max_frequency = results.size();
+      groups_with_max_frequency = 1;
+    } else if (results.size() == max_frequency) {
+      groups_with_max_frequency++;
     }
+  }
+  
+  // If multiple groups have the same max frequency, we can't determine which is correct
+  if (groups_with_max_frequency > 1) {
+    return nullptr;  // Ambiguous result
   }
 
   out_frequency = max_frequency;

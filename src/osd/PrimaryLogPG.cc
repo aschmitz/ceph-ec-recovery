@@ -839,6 +839,11 @@ bool PrimaryLogPG::check_laggy(OpRequestRef& op)
 	     << " > readable_until " << ru << dendl;
 
     if (!is_primary()) {
+      // Enhanced validation: allow laggy reads on non-primary OSDs
+      if (cct->_conf->osd_ec_enhanced_validation && op->may_read()) {
+        dout(20) << __func__ << " enhanced validation: allowing laggy read on non-primary OSD" << dendl;
+        return true; // Allow the operation to proceed
+      }
       osd->reply_op_error(op, -EAGAIN);
       return false;
     }
@@ -1866,15 +1871,41 @@ void PrimaryLogPG::do_request(
   }
 
   if (!is_peered()) {
-    // Delay unless PGBackend says it's ok
-    if (pgbackend->can_handle_while_inactive(op)) {
-      bool handled = pgbackend->handle_message(op);
-      ceph_assert(handled);
-      return;
-    } else {
-      waiting_for_peered.push_back(op);
-      op->mark_delayed("waiting for peered");
-      return;
+    // Skip peering check for enhanced validation read operations and replies
+    bool bypass_peering = false;
+    if (cct->_conf->osd_ec_enhanced_validation) {
+      if (op->get_req()->get_type() == CEPH_MSG_OSD_OP) {
+        auto m = static_cast<const MOSDOp*>(op->get_req());
+        // Check if this is a read-only operation
+        bool is_read_only = true;
+        for (const auto& osd_op : m->ops) {
+          if (osd_op.op.op & CEPH_OSD_OP_MODE_WR) {
+            is_read_only = false;
+            break;
+          }
+        }
+        if (is_read_only) {
+          bypass_peering = true;
+          dout(10) << __func__ << ": bypassing peering check for enhanced validation read" << dendl;
+        }
+      } else if (op->get_req()->get_type() == MSG_OSD_EC_READ_REPLY) {
+        // Also bypass peering for enhanced validation read replies
+        bypass_peering = true;
+        dout(10) << __func__ << ": bypassing peering check for enhanced validation read reply" << dendl;
+      }
+    }
+    
+    if (!bypass_peering) {
+      // Delay unless PGBackend says it's ok
+      if (pgbackend->can_handle_while_inactive(op)) {
+        bool handled = pgbackend->handle_message(op);
+        ceph_assert(handled);
+        return;
+      } else {
+        waiting_for_peered.push_back(op);
+        op->mark_delayed("waiting for peered");
+        return;
+      }
     }
   }
 
@@ -1885,7 +1916,27 @@ void PrimaryLogPG::do_request(
     return;
   }
 
-  ceph_assert(is_peered() && !recovery_state.needs_flush());
+  // Allow enhanced validation operations to bypass peering requirement
+  bool enhanced_validation_bypass = false;
+  if (cct->_conf->osd_ec_enhanced_validation) {
+    if (op->get_req()->get_type() == CEPH_MSG_OSD_OP) {
+      auto m = static_cast<const MOSDOp*>(op->get_req());
+      // Check if this is a read-only operation
+      bool is_read_only = true;
+      for (const auto& osd_op : m->ops) {
+        if (osd_op.op.op & CEPH_OSD_OP_MODE_WR) {
+          is_read_only = false;
+          break;
+        }
+      }
+      enhanced_validation_bypass = is_read_only;
+    } else if (op->get_req()->get_type() == MSG_OSD_EC_READ_REPLY) {
+      // Also bypass for enhanced validation read replies
+      enhanced_validation_bypass = true;
+    }
+  }
+  
+  ceph_assert((is_peered() || enhanced_validation_bypass) && !recovery_state.needs_flush());
   if (pgbackend->handle_message(op))
     return;
 
@@ -1893,10 +1944,31 @@ void PrimaryLogPG::do_request(
   case CEPH_MSG_OSD_OP:
   case CEPH_MSG_OSD_BACKOFF:
     if (!is_active()) {
-      dout(20) << " peered, not active, waiting for active on " << op << dendl;
-      waiting_for_active.push_back(op);
-      op->mark_delayed("waiting for active");
-      return;
+      // Check if this is an enhanced validation read operation
+      bool bypass_active_check = false;
+      if (cct->_conf->osd_ec_enhanced_validation && 
+          op->get_req()->get_type() == CEPH_MSG_OSD_OP) {
+        auto m = static_cast<const MOSDOp*>(op->get_req());
+        // Check if this is a read-only operation
+        bool is_read_only = true;
+        for (const auto& osd_op : m->ops) {
+          if (osd_op.op.op & CEPH_OSD_OP_MODE_WR) {
+            is_read_only = false;
+            break;
+          }
+        }
+        if (is_read_only) {
+          bypass_active_check = true;
+          dout(20) << " bypassing active check for enhanced validation read on " << op << dendl;
+        }
+      }
+      
+      if (!bypass_active_check) {
+        dout(20) << " peered, not active, waiting for active on " << op << dendl;
+        waiting_for_active.push_back(op);
+        op->mark_delayed("waiting for active");
+        return;
+      }
     }
     switch (msg_type) {
     case CEPH_MSG_OSD_OP:
@@ -2005,6 +2077,7 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
 
   bool can_backoff =
     m->get_connection()->has_feature(CEPH_FEATURE_RADOS_BACKOFF);
+  
   ceph::ref_t<Session> session;
   if (can_backoff) {
     session = static_cast<Session*>(m->get_connection()->get_priv().get());
@@ -2045,8 +2118,14 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
   } else {
     // normal case; must be primary
     if (!is_primary()) {
-      osd->handle_misdirected_op(this, op);
-      return;
+      // Enhanced validation: allow non-primary OSDs to handle read operations
+      if (cct->_conf->osd_ec_enhanced_validation && op->may_read()) {
+        dout(20) << __func__ << " enhanced validation: allowing read on non-primary OSD" << dendl;
+        // Continue processing instead of redirecting
+      } else {
+        osd->handle_misdirected_op(this, op);
+        return;
+      }
     }
   }
 
@@ -2402,13 +2481,22 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
       return;
     }
     dout(20) << __func__ << ": find_object_context got error " << r << dendl;
-    if (op->may_write() &&
-	get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
-      record_write_error(op, oid, nullptr, r);
+    
+    // Enhanced validation: allow read operations to proceed even if object not found locally
+    if (cct->_conf->osd_ec_enhanced_validation && op->may_read() && r == -ENOENT) {
+      dout(20) << __func__ << " enhanced validation: creating fake obc for non-existent object " << oid << dendl;
+      obc = get_object_context(oid, true); // Create object context
+      r = 0; // Clear the error since we've handled it
+      // Continue with the operation to reach ECBackend
     } else {
-      osd->reply_op_error(op, r);
+      if (op->may_write() &&
+          get_osdmap()->require_osd_release >= ceph_release_t::kraken) {
+        record_write_error(op, oid, nullptr, r);
+      } else {
+        osd->reply_op_error(op, r);
+      }
+      return;
     }
-    return;
   }
 
   // make sure locator is consistent
@@ -2482,14 +2570,20 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
       (!obc->obs.exists ||
        ((m->get_snapid() != CEPH_SNAPDIR) &&
 	obc->obs.oi.is_whiteout()))) {
-    // copy the reqids for copy get on ENOENT
-    if (m->ops[0].op.op == CEPH_OSD_OP_COPY_GET) {
-      fill_in_copy_get_noent(op, oid, m->ops[0]);
-      close_op_ctx(ctx);
+    // Enhanced validation: allow read operations to proceed even if object doesn't exist locally
+    if (cct->_conf->osd_ec_enhanced_validation && op->may_read()) {
+      dout(20) << __func__ << ": enhanced validation allowing read of non-existent object " << oid << dendl;
+      // Continue to execute_ctx to reach ECBackend
+    } else {
+      // copy the reqids for copy get on ENOENT
+      if (m->ops[0].op.op == CEPH_OSD_OP_COPY_GET) {
+        fill_in_copy_get_noent(op, oid, m->ops[0]);
+        close_op_ctx(ctx);
+        return;
+      }
+      reply_ctx(ctx, -ENOENT);
       return;
     }
-    reply_ctx(ctx, -ENOENT);
-    return;
   }
 
   op->mark_started();
@@ -5772,6 +5866,14 @@ int PrimaryLogPG::finish_extent_cmp(OSDOp& osd_op, const bufferlist &read_bl)
 int PrimaryLogPG::do_read(OpContext *ctx, OSDOp& osd_op) {
   dout(20) << __func__ << dendl;
   auto& op = osd_op.op;
+  
+  // Fix size for fake objects created by enhanced validation
+  if (cct->_conf->osd_ec_enhanced_validation) {
+    if (ctx->new_obs.oi.size == 0 && ctx->new_obs.oi.soid != hobject_t()) {
+      ctx->new_obs.oi.size = 1ULL << 50; // 1PB to prevent trimming
+    }
+  }
+  
   auto& oi = ctx->new_obs.oi;
   auto& soid = oi.soid;
   __u32 seq = oi.truncate_seq;

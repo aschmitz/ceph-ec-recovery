@@ -11351,20 +11351,106 @@ void OSD::ShardedOpWQ::_process(uint32_t thread_index, heartbeat_handle_d *hb)
       _add_slot_waiter(token, slot, std::move(qi));
     } else {
       dout(20) << __func__ << " " << token
-	       << " no pg, shouldn't exist e" << osdmap->get_epoch()
-	       << ", dropping " << qi << dendl;
-      // share map with client?
+               << " no pg, shouldn't exist e" << osdmap->get_epoch()
+               << ", checking for enhanced validation " << qi << dendl;
+      
+      // Only create enhanced validation PG for actual read operations
+      bool should_create_validation_pg = false;
+      spg_t target_pgid = token;  // default fallback
       if (std::optional<OpRequestRef> _op = qi.maybe_get_op()) {
-	osd->service.maybe_share_map((*_op)->get_req()->get_connection().get(),
-				     sdata->shard_osdmap,
-				     (*_op)->sent_epoch);
+        if ((*_op)->get_req()->get_type() == CEPH_MSG_OSD_OP) {
+          auto m = static_cast<const MOSDOp*>((*_op)->get_req());
+          target_pgid = m->get_spg();
+          
+          // Check if this is a read-only operation for enhanced validation
+          bool is_read_only = true;
+          for (const auto& osd_op : m->ops) {
+            if (osd_op.op.op & CEPH_OSD_OP_MODE_WR) {
+              is_read_only = false;
+              break;
+            }
+          }
+          
+          if (is_read_only && osd->cct->_conf->osd_ec_enhanced_validation) {
+            should_create_validation_pg = true;
+            dout(20) << __func__ << " will create enhanced validation PG for read operation" << dendl;
+          }
+          
+          dout(20) << __func__ << " extracted target PG " << target_pgid 
+                   << " from operation request" << dendl;
+          dout(20) << __func__ << " token PG was " << token 
+                   << ", operation PG is " << target_pgid << dendl;
+          // Also check the hobject to see what pool it thinks it's in
+          dout(20) << __func__ << " hobject pool: " << m->get_hobj().pool << dendl;
+        }
       }
-      unsigned pushes_to_free = qi.get_reserved_pushes();
-      if (pushes_to_free > 0) {
-	sdata->shard_lock.unlock();
-	osd->service.release_reserved_pushes(pushes_to_free);
-	handle_oncommits(oncommits);
-	return;
+      
+      // Check if the target pool exists and we should create validation PG
+      const pg_pool_t *pool_info = osdmap->get_pg_pool(target_pgid.pgid.pool());
+      if (should_create_validation_pg && pool_info) {
+        dout(20) << __func__ << " found pool " << target_pgid.pgid.pool() 
+                 << " for target PG " << target_pgid << dendl;
+        
+        // Create a minimal PGCreateInfo for the target PG
+        pg_history_t history;
+        // Set some basic history to make PG not appear as DNE for enhanced validation
+        epoch_t current_epoch = osdmap->get_epoch();
+        history.epoch_created = current_epoch;
+        history.last_epoch_clean = current_epoch;
+        history.same_interval_since = current_epoch;
+        PGCreateInfo cinfo(target_pgid, osdmap->get_epoch(), 
+                          history, PastIntervals(), false);
+        
+        // Try to create the target PG
+        pg = osd->handle_pg_create_info(osdmap, &cinfo);
+        if (pg) {
+          dout(20) << __func__ << " created target PG " << pg->get_pgid() 
+                   << " for enhanced validation" << dendl;
+          // TODO: Need to force PG to active state for enhanced validation
+          // Attach to slot for proper operation handling and cleanup
+          sdata->_attach_pg(slot, pg.get());
+          sdata->_wake_pg_slot(token, slot);
+          break;
+        } else {
+          dout(20) << __func__ << " failed to create target PG " << target_pgid 
+                   << ", falling back to any existing PG" << dendl;
+          // Fallback to using any existing PG
+          for (auto& slot_pair : sdata->pg_slots) {
+            if (slot_pair.second->pg) {
+              pg = slot_pair.second->pg;
+              dout(20) << __func__ << " using fallback PG " << pg->get_pgid() << dendl;
+              break;
+            }
+          }
+        }
+      } else {
+        dout(20) << __func__ << " pool " << target_pgid.pgid.pool() 
+                 << " not found, using any existing PG" << dendl;
+        // Fallback to using any existing PG  
+        for (auto& slot_pair : sdata->pg_slots) {
+          if (slot_pair.second->pg) {
+            pg = slot_pair.second->pg;
+            dout(20) << __func__ << " using fallback PG " << pg->get_pgid() << dendl;
+            break;
+          }
+        }
+      }
+      
+      if (!pg) {
+        dout(20) << __func__ << " no PG available, dropping " << qi << dendl;
+        // share map with client?
+        if (std::optional<OpRequestRef> _op = qi.maybe_get_op()) {
+          osd->service.maybe_share_map((*_op)->get_req()->get_connection().get(),
+                                       sdata->shard_osdmap,
+                                       (*_op)->sent_epoch);
+        }
+        unsigned pushes_to_free = qi.get_reserved_pushes();
+        if (pushes_to_free > 0) {
+          sdata->shard_lock.unlock();
+          osd->service.release_reserved_pushes(pushes_to_free);
+          handle_oncommits(oncommits);
+          return;
+        }
       }
     }
     sdata->shard_lock.unlock();

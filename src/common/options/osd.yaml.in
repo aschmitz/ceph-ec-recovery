@@ -1151,6 +1151,26 @@ options:
   level: advanced
   default: false
   with_legacy: true
+# Enhanced validation mode for EC corruption recovery
+- name: osd_ec_enhanced_validation
+  type: bool
+  level: advanced
+  desc: Enable enhanced validation mode for EC corruption recovery
+  long_desc: When enabled, EC reads will attempt to read all available shards and test multiple reconstruction combinations to identify and recover from incorrectly calculated EC shards.
+  default: false
+  with_legacy: true
+- name: osd_ec_validation_timeout
+  type: uint
+  level: advanced
+  desc: Timeout in seconds for enhanced EC validation operations
+  default: 30
+  with_legacy: true
+- name: osd_ec_validation_max_combinations
+  type: uint
+  level: advanced
+  desc: Maximum number of shard combinations to test during enhanced validation
+  default: 100
+  with_legacy: true
 - name: osd_recovery_delay_start
   type: float
   level: advanced
