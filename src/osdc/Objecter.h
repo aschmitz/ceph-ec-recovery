@@ -1656,6 +1656,7 @@ private:
   uint64_t max_linger_id{0};
   std::atomic<unsigned> num_in_flight{0};
   std::atomic<int> global_op_flags{0}; // flags which are applied to each IO op
+  std::atomic<int> target_osd{-1}; // OSD ID to target for enhanced validation reads, -1 means disabled
   bool keep_balanced_budget = false;
   bool honor_pool_full = true;
 
@@ -2846,6 +2847,10 @@ public:
     global_op_flags.fetch_and(~flags);
   }
 
+  int get_target_osd() const { return target_osd; }
+  void set_target_osd(int osd_id) { target_osd = osd_id; }
+  void clear_target_osd() { target_osd = -1; }
+
   /// cancel an in-progress request with the given return code
 private:
   int op_cancel(OSDSession *s, ceph_tid_t tid, int r);
@@ -3280,6 +3285,12 @@ public:
 		   CEPH_OSD_FLAG_READ, onfinish, objver);
     o->snapid = snap;
     o->outbl = pbl;
+    // Use target OSD for enhanced validation reads
+    int target_osd_id = target_osd.load();
+    if (target_osd_id >= 0) {
+      o->target.osd = target_osd_id;
+      o->target.manual_osd_target = true;
+    }
     ceph_tid_t tid;
     op_submit(o, &tid);
     return tid;

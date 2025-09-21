@@ -681,6 +681,10 @@ public:
   void set_filer_flags(int flags);
   void clear_filer_flags(int flags);
 
+  void set_target_osd(int osd_id);
+  void clear_target_osd();
+  int get_target_osd() const;
+
   void tear_down_cache();
 
   void update_metadata(std::string const &k, std::string const &v);
@@ -1128,6 +1132,8 @@ protected:
   Objecter  *objecter;
 
   client_t whoami;
+
+  int target_osd;  // OSD ID to target for enhanced validation reads, -1 means disabled
 
   /* The state migration mechanism */
   enum _state {

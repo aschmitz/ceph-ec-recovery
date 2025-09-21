@@ -360,6 +360,7 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
     monclient(mc),
     objecter(objecter_),
     whoami(mc->get_global_id()),
+    target_osd(-1),
     mount_state(CLIENT_UNMOUNTED, "Client::mountstate_lock"),
     initialize_state(CLIENT_NEW, "Client::initstate_lock"),
     cct_deleter{m->cct, [](CephContext *p) {p->put();}},
@@ -15873,6 +15874,28 @@ void Client::clear_filer_flags(int flags)
   std::scoped_lock l(client_lock);
   ceph_assert(flags == CEPH_OSD_FLAG_LOCALIZE_READS);
   objecter->clear_global_op_flag(flags);
+}
+
+void Client::set_target_osd(int osd_id)
+{
+  std::scoped_lock l(client_lock);
+  ceph_assert(osd_id >= 0);
+  target_osd = osd_id;
+  objecter->set_target_osd(osd_id);
+  ldout(cct, 5) << __func__ << " setting target OSD to " << osd_id << dendl;
+}
+
+void Client::clear_target_osd()
+{
+  std::scoped_lock l(client_lock);
+  target_osd = -1;
+  objecter->clear_target_osd();
+  ldout(cct, 5) << __func__ << " clearing target OSD" << dendl;
+}
+
+int Client::get_target_osd() const
+{
+  return target_osd;
 }
 
 // called before mount

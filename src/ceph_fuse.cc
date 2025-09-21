@@ -84,6 +84,8 @@ void usage()
 "usage: ceph-fuse [-n client.username] [-m mon-ip-addr:mon-port] <mount point> [OPTIONS]\n"
 "  --client_mountpoint/-r <sub_directory>\n"
 "                    use sub_directory as the mounted root, rather than the full Ceph tree.\n"
+"  --target-osd <osd_id>\n"
+"                    target reads to a specific OSD for enhanced validation (slower but more reliable).\n"
 "\n";
   fuse_usage();
   generic_client_usage();
@@ -91,6 +93,7 @@ void usage()
 
 int main(int argc, const char **argv, const char *envp[]) {
   int filer_flags = 0;
+  int target_osd = -1;
   //cerr << "ceph-fuse starting " << myrank << "/" << world << std::endl;
   auto args = argv_to_vec(argc, argv);
   if (args.empty()) {
@@ -117,6 +120,8 @@ int main(int argc, const char **argv, const char *envp[]) {
     } else if (ceph_argparse_flag(args, i, "--localize-reads", (char*)nullptr)) {
       cerr << "setting CEPH_OSD_FLAG_LOCALIZE_READS" << std::endl;
       filer_flags |= CEPH_OSD_FLAG_LOCALIZE_READS;
+    } else if (ceph_argparse_witharg(args, i, &target_osd, cerr, "--target-osd", (char*)nullptr)) {
+      cerr << "setting target OSD to " << target_osd << std::endl;
     } else if (ceph_argparse_flag(args, i, "-V", (char*)nullptr)) {
       const char* tmpargv[] = {
 	"ceph-fuse",
@@ -277,6 +282,9 @@ int main(int argc, const char **argv, const char *envp[]) {
     client = new StandaloneClient(messenger, mc, icp);
     if (filer_flags) {
       client->set_filer_flags(filer_flags);
+    }
+    if (target_osd >= 0) {
+      client->set_target_osd(target_osd);
     }
 
     cfuse = new CephFuse(client, forker.get_signal_fd());
