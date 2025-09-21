@@ -8,6 +8,8 @@ If you find yourself in a similar situation, I would strongly recommend *not* ru
 
 Significant portions of this modification were created using Anthropic's Claude system in July 2025. It created several documentation files describing the intended behavior, but you should not consider those authoritative. Additionally, because this was an isolated read-only environment, I did not pay close attention to the correctness of any read-write checks: again, you use any of this code at your own risk, and should not use it on production OSDs backed by real data.
 
+This repository was created to be archived, as I have no intention of maintaining this as a patchset against Ceph: it is provided only in the hope that it may be useful to someone else if they run into the same (or very similar) issues, but there is absolutely no support for it.
+
 ## The issue I experienced
 
 I had configured Ceph to use Blaum-Roth coding for an erasure coded pool, and did not explicitly set the value of `w`. Blaum-Roth coding requires that the value of `w+1` must be a prime (see page 29 of the [Jerasure manual](https://github.com/ceph/jerasure/blob/de1739cc8483696506829b52e7fda4f6bb195e6a/Manual.pdf)). Although at one point Ceph developers [added a check for this](https://tracker.ceph.com/issues/6754), for [somewhat obscure backwards-compatibility reasons](https://github.com/ceph/ceph/pull/2556), Ceph has a default value for `w` of 7. (Notably, 7+1 = 8, which is not prime.)
