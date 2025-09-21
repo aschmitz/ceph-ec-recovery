@@ -2408,9 +2408,30 @@ struct CallClientContexts :
           want_shards.insert(i);
         }
         
-        // Enhanced validation mode enabled
-        
-        r = ec->try_all_combinations_validation(hoid, to_decode, want_shards, 0, &bl);
+        // Enhanced validation mode enabled - extract authoritative checksum from object info
+        uint32_t expected_checksum = 0;
+
+        // Try to get the authoritative data_digest from object attributes
+        if (res.attrs && res.attrs->count(OI_ATTR)) {
+          try {
+            object_info_t oi;
+            auto bl_it = res.attrs->at(OI_ATTR).cbegin();
+            oi.decode(bl_it);
+            if (oi.is_data_digest()) {
+              expected_checksum = oi.data_digest;
+              ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: using authoritative checksum 0x"
+                       << std::hex << expected_checksum << std::dec << dendl;
+            } else {
+              ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: no data_digest available in object info" << dendl;
+            }
+          } catch (const std::exception &e) {
+            ldpp_dout(ec->get_parent()->get_dpp(), 5) << "Enhanced validation: failed to decode object_info: " << e.what() << dendl;
+          }
+        } else {
+          ldpp_dout(ec->get_parent()->get_dpp(), 15) << "Enhanced validation: no object attributes available" << dendl;
+        }
+
+        r = ec->try_all_combinations_validation(hoid, to_decode, want_shards, expected_checksum, &bl);
         if (r < 0) {
           // Enhanced validation failed - data is corrupted, return I/O error
           // Don't fall back to legacy decode since we know the data is bad
@@ -2847,9 +2868,46 @@ const std::vector<ECBackend::ValidationResult>* ECBackend::select_best_validatio
   const vector<ValidationResult> *best_group = nullptr;
   size_t max_frequency = 0;
   bool found_expected_checksum = false;
-
   size_t groups_with_max_frequency = 0;
   
+  // If we have an expected checksum, use it for enhanced validation
+  if (expected_checksum != 0) {
+    const vector<ValidationResult> *checksum_match_group = nullptr;
+    const vector<ValidationResult> *checksum_fail_group = nullptr;
+
+    // First pass: look for checksum matches vs failures
+    for (auto& p : data_groups) {
+      const vector<ValidationResult>& results = p.second;
+      if (results.empty()) continue;
+
+      // Check if this reconstruction matches the expected checksum
+      uint32_t reconstruction_checksum = results[0].data.crc32c(-1);
+      if (reconstruction_checksum == expected_checksum) {
+        if (!checksum_match_group || results.size() > checksum_match_group->size()) {
+          checksum_match_group = &results;
+          found_expected_checksum = true;
+        }
+      } else {
+        if (!checksum_fail_group || results.size() > checksum_fail_group->size()) {
+          checksum_fail_group = &results;
+        }
+      }
+    }
+
+    // Conservative checksum policy: Only reject checksum failures if we have checksum matches
+    if (checksum_match_group) {
+      // We found at least one reconstruction that matches the expected checksum
+      // Select the most frequent checksum-matching group
+      out_frequency = checksum_match_group->size();
+      out_found_expected = true;
+      return checksum_match_group;
+    }
+
+    // No checksum matches found - fall back to frequency-based selection
+    // This handles cases where checksums might be corrupted or have collisions
+  }
+
+  // Frequency-based selection (original logic)
   for (auto& p : data_groups) {
     const vector<ValidationResult>& results = p.second;
     
