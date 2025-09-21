@@ -1,245 +1,76 @@
-# Ceph - a scalable distributed storage system
+# Extended Ceph EC Recovery
 
-See https://ceph.com/ for current information about Ceph.
+This is a source release of code I used to recover from a misconfiguration leading to corrupted EC shards on a decently-sized (~250 TB raw) Ceph pool. It is forked from Ceph 17.2.7, which was the version I was running at the time I realized what the issue was. This code may not be particularly useful to anyone else, and certainly not as-is, but it documents one possible way of recovering from this situation.
 
+If you find yourself in a similar situation, I would strongly recommend *not* running this code as-is, but instead looking through the commits after the fork and seeing what they are doing. It is plausible these changes (or equivalent ones) can be applied to the current version of Ceph you are running, which may let you (carefully!) recover data successfully.
 
-## Contributing Code
+***Under no circumstances* should you run this modified version of Ceph on your production Ceph OSDs.** Running any of this code is absolutely at your own risk. This code was designed to have deliberately modified behavior, and was only evaluated for reads, not for writes. A very small amount of attention was paid to not corrupting write behavior, but you should not assume it is safe.
 
-Most of Ceph is dual-licensed under the LGPL version 2.1 or 3.0. Some
-miscellaneous code is either public domain or licensed under a BSD-style
-license.
+Significant portions of this modification were created using Anthropic's Claude system in July 2025. It created several documentation files describing the intended behavior, but you should not consider those authoritative. Additionally, because this was an isolated read-only environment, I did not pay close attention to the correctness of any read-write checks: again, you use any of this code at your own risk, and should not use it on production OSDs backed by real data.
 
-The Ceph documentation is licensed under Creative Commons Attribution Share
-Alike 3.0 (CC-BY-SA-3.0). 
+## The issue I experienced
 
-Some headers included in the `ceph/ceph` repository are licensed under the GPL.
-See the file `COPYING` for a full inventory of licenses by file.
+I had configured Ceph to use Blaum-Roth coding for an erasure coded pool, and did not explicitly set the value of `w`. Blaum-Roth coding requires that the value of `w+1` must be a prime (see page 29 of the [Jerasure manual](https://github.com/ceph/jerasure/blob/de1739cc8483696506829b52e7fda4f6bb195e6a/Manual.pdf)). Although at one point Ceph developers [added a check for this](https://tracker.ceph.com/issues/6754), for [somewhat obscure backwards-compatibility reasons](https://github.com/ceph/ceph/pull/2556), Ceph has a default value for `w` of 7. (Notably, 7+1 = 8, which is not prime.)
 
-All code contributions must include a valid "Signed-off-by" line. See the file
-`SubmittingPatches.rst` for details on this and instructions on how to generate
-and submit patches.
+Because I did not change the value of `w` from the default value, this resulted in problems in Blaum-Roth's encoding where some erasure coding shards were created that did not properly decode to the expected value, with moderately low probability. (I have not carefully studied the Blaum-Roth encoding to determine why this is true, but my impression is that using a non-prime `w+1` value can result in multiple possible solutions when decoding data.) While this error was uncommon (and therefore likely was not noticed [in some tests](https://tracker.ceph.com/issues/9572)), in a large enough dataset measuring in the dozens of terabytes, I experienced it thousands of times, corrupting separate checksums.
 
-Assignment of copyright is not required to contribute code. Code is
-contributed under the terms of the applicable license.
+For completeness, the affected EC profile was:
 
+~~~
+# ceph osd erasure-code-profile get erasure_k4_m2
+crush-device-class=hdd
+crush-failure-domain=host
+crush-root=default
+k=4
+m=2
+packetsize=2048
+plugin=jerasure
+technique=blaum_roth
+w=7
+~~~
 
-## Checking out the source
+### Symptoms
 
-Clone the ceph/ceph repository from github by running the following command on
-a system that has git installed:
+Oddly enough, reading affected files using the Linux CephFS *kernel module* returned files with chunks of (apparently) garbage data without alerting the reading program to issues. However, using the CephFS *FUSE* client returned errors when attempting to read affected files. I have not dug into why the kernel module suppressed errors while CephFS surfaced them, but this caused some confusion because I did not immediately notice the corruption when copying some affected files.
 
-	git clone git@github.com:ceph/ceph
+The corruption in files was primarily apparent in large files (as they had a higher probability of containing an affected RADOS object), and checksumming sufficiently large files routinely failed. The failures were consistent: I would receive the same checksum each time, even though the data inside was incorrect. When I had files that were known to be good to compare to, chunks of data were apparently random, generally matching up with kilobyte boundaries. I did not investigate whether this occurred only on EC "packet" sizes, RADOS object sizes, or otherwise.
 
-Alternatively, if you are not a github user, you should run the following
-command on a system that has git installed:
+I found that by taking certain OSDs offline, I was able to trigger *different* read responses, often resulting in correct data. I suspect this happened by effectively taking offline incorrect EC shards. However, some sufficiently large files had objects that appeared to be affected by different sets of OSDs, meaning I couldn't read them directly. (In my CephFS use case, this meant that I had to recover the files by reading back all individual objects that could be read back without errors, turning off different sets of OSDs, retrying previously-failed objects, and repeating until all objects had been read successfully, then concatenating them into the targeted file. While I made scripts to do so, those scripts are not part of this repository because the work was significantly more manual.)
 
-	git clone git://github.com/ceph/ceph
+# The solution contained here
 
-When the `ceph/ceph` repository has been cloned to your system, run the
-following commands to move into the cloned `ceph/ceph` repository and to check
-out the git submodules associated with it:
+Because combining the data from different OSDs appeared to be working, and there were checksums within Ceph that appeared to detect corruption (at least when read via FUSE!), I decided that the best way to handle potentially-inconsistent reads was to:
 
-    cd ceph
-	git submodule update --init --recursive
+1. Read all of the (available) EC shards for a given stripe of data.
+2. Reassemble the object in each possible way (in my case, this meant "6 choose 4" = 15 possible arrangements), taking a checksum of each arrangement.
+3. For the possible decodings that matched the stored checksum (if available), choose the most common decoding, and return it as the "real" value.
 
+I had initially attempted to do this via `ceph-fuse`, but it turns out that the OSDs actually do EC reassembly, and clients do not (easily?) have the ability to read individual EC shards, so instead I decided I would create a modified OSD, not part of any CRUSH map or pool (so no "normal" reads or writes would be directed to it), but part of the Ceph cluster, and use it to read the shards and perform the algorithm above.
 
-## Build Prerequisites
+In my case, I had pools using `nvme` and `hdd` classes, so I created an OSD using an `ssd` class, which prevented it from being used by any pools.
 
-*section last updated 27 Jul 2023*
+This also required modifications to `ceph-fuse` and client libraries to allow directing reads at a specific OSD, so I could read exclusively from the modified OSD. After that, it was a "simple" matter of reading all files from the old pool and copying them to a newly-created pool using a different encoding method (Ceph does not appear to have built-in tooling for doing this, although it is likely a fairly rare operation and is subject to race conditions under normal operation). For CephFS, I set the new erasure coding pool on a "high-level" directory and verified any subdirectories had not been explicitly set to the old erasure coding pool, ensuring that any newly-created files would end up on the new pool.
 
-Make sure that ``curl`` is installed. The Debian and Ubuntu ``apt`` command is
-provided here, but if you use a system with a different package manager, then
-you must use whatever command is the proper counterpart of this one:
+# Compilation and running
 
-    apt install curl
+As my Ceph installation was running on Debian 12, I installed a separate Debian 12 VM for compiling the modified version of Ceph. In the process of doing this, I ran into some issues with Boost refusing to compile. You may need to apply the patches in `boost-1.73-py310.txt` to the downloaded copy of Boost when compiling.
 
-Install Debian or RPM package dependencies by running the following command:
+Besides that, the usual "install_deps.sh", "do_cmake.sh", and ninja commands built a copy of Ceph that ran successfully. Copying the `build` directory to the host for my modified OSD under `/opt/ceph-test/build`, I ran the OSD as `LD_LIBRARY_PATH=/opt/ceph-test/build/lib:${LD_LIBRARY_PATH} CEPH_LIB=/opt/ceph-test/build/lib ./build/bin/ceph-osd --foreground --cluster ceph --id 4 --setuser ceph --setgroup ceph --conf /opt/ceph-test/ceph-debug.conf` (where my modified Ceph OSD used ID 4).
 
-	./install-deps.sh
+(My `ceph-debug.conf` simply specified the fsid, mon_host values, and then `osd_ec_enhanced_validation = true` .)
 
-Install the ``python3-routes`` package:
+The FUSE client was then run using `LD_LIBRARY_PATH=/opt/ceph-test/build/lib:${LD_LIBRARY_PATH} ./ceph-fuse --target-osd 4 /mnt/test` (again, where my modified Ceph OSD used ID 4).
 
-    apt install python3-routes
+After that, I ran `python3 recovery-scripts/migrate_cephfs_files.py --threads=8 --skip-verification /mnt/test/bulk cephfs_data_bulk cephfs_data_bulk_reed` to migrate data from the `cephfs_data_bulk` pool (the broken Blaum-Roth pool) to `cephfs_data_bulk_reed` (a newly-created Reed-Solomon pool).
 
+# Migration scripts
 
-## Building Ceph
+As described above, there is a script, `recovery-scripts/migrate_cephfs_pool.py` that recursively verifies which pools (if any) are set for a given CephFS mountpoint, and changes any pools from the old pool to the new pool (while not touching other existing pools if they are specified, or any unset pool settings). This was primarily used to verify that I had not explicitly set the old pool on any directories I had forgotten about. While changing the pool specified for a directory affects *newly-created* files, it does not move existing files, so that must be done separately.
 
-These instructions are meant for developers who are compiling the code for
-development and testing. To build binaries that are suitable for installation
-we recommend that you build `.deb` or `.rpm` packages, or refer to
-``ceph.spec.in`` or ``debian/rules`` to see which configuration options are
-specified for production builds.
+The `recovery-scripts/migrate_cephfs_files.py` script uses multiple threads to read files from the old pool under the specified directory, and recreate them (presumably on the new pool, assuming you've specified it as the default for new files). In my case, I found eight threads to be roughly optimal for total throughput, although you may wish to modify this number. By default, the script will read back both written files and ensure they have the same checksums: after you have convinced yourself that the script is operating successfully, it is obviously faster to disable this verification.
 
-To build Ceph, make sure that you are in the top-level `ceph` directory that
-contains `do_cmake.sh` and `CONTRIBUTING.rst` and run the following commands:
+Because the file migration script simply reads back existing files while writing them to new files in the same directory and then atomically swaps the new file over the old one, it should not result in any time during which the file can't be *read*. However, for the same reason, if another process attempts to write to the file while it is being migrated, the script will not detect this, and will instead overwrite any changes that have been made. As a result, I stopped various processes that might be working with data and migrated those directories individually (using the same script) and restarted those processes, rather than stopping all work using the CephFS mountpoint on that pool.
 
-	./do_cmake.sh
-	cd build
-	ninja
+The file migration script is "smart" enough to only migrate files that are on the old pool, so it is safe to re-run it, or run it on higher-level directories after some subdirectories have been migrated separately. (However, because it must check each file, it may still take a very long time to run if there are many small files.)
 
-``do_cmake.sh`` by default creates a "debug build" of Ceph, which can be up to
-five times slower than a non-debug build.  Pass
-``-DCMAKE_BUILD_TYPE=RelWithDebInfo`` to ``do_cmake.sh`` to create a non-debug
-build.
-
-[Ninja](https://ninja-build.org/) is the buildsystem used by the Ceph project
-to build test builds.  The number of jobs used by `ninja` is derived from the
-number of CPU cores of the building host if unspecified. Use the `-j` option to
-limit the job number if the build jobs are running out of memory. If you
-attempt to run `ninja` and receive a message that reads `g++: fatal error:
-Killed signal terminated program cc1plus`, then you have run out of memory.
-Using the `-j` option with an argument appropriate to the hardware on which the
-`ninja` command is run is expected to result in a successful build. For example,
-to limit the job number to 3, run the command `ninja -j 3`. On average, each
-`ninja` job run in parallel needs approximately 2.5 GiB of RAM.
-
-This documentation assumes that your build directory is a subdirectory of the
-`ceph.git` checkout. If the build directory is located elsewhere, point
-`CEPH_GIT_DIR` to the correct path of the checkout. Additional CMake args can
-be specified by setting ARGS before invoking ``do_cmake.sh``.  See [cmake
-options](#cmake-options) for more details. For example:
-
-    ARGS="-DCMAKE_C_COMPILER=gcc-7" ./do_cmake.sh
-
-To build only certain targets, run a command of the following form:
-
-	ninja [target name]
-
-To install:
-
-	ninja install
- 
-### CMake Options
-
-If you run the `cmake` command by hand, there are many options you can
-set with "-D". For example, the option to build the RADOS Gateway is
-defaulted to ON. To build without the RADOS Gateway:
-
-	cmake -DWITH_RADOSGW=OFF [path to top-level ceph directory]
-
-Another example below is building with debugging and alternate locations 
-for a couple of external dependencies:
-
-	cmake -DLEVELDB_PREFIX="/opt/hyperleveldb" \
-	-DCMAKE_INSTALL_PREFIX=/opt/ceph -DCMAKE_C_FLAGS="-Og -g3 -gdwarf-4" \
-	..
-
-To view an exhaustive list of -D options, you can invoke `cmake` with:
-
-	cmake -LH
-
-If you often pipe `ninja` to `less` and would like to maintain the
-diagnostic colors for errors and warnings (and if your compiler
-supports it), you can invoke `cmake` with:
-
-	cmake -DDIAGNOSTICS_COLOR=always ...
-
-Then you'll get the diagnostic colors when you execute:
-
-	ninja | less -R
-
-Other available values for 'DIAGNOSTICS_COLOR' are 'auto' (default) and
-'never'.
-
-
-## Building a source tarball
-
-To build a complete source tarball with everything needed to build from
-source and/or build a (deb or rpm) package, run
-
-	./make-dist
-
-This will create a tarball like ceph-$version.tar.bz2 from git.
-(Ensure that any changes you want to include in your working directory
-are committed to git.)
-
-
-## Running a test cluster
-
-From the `ceph/` directory, run the following commands to launch a test Ceph
-cluster:
-
-	cd build
-	ninja vstart        # builds just enough to run vstart
-	../src/vstart.sh --debug --new -x --localhost --bluestore
-	./bin/ceph -s
-
-Most Ceph commands are available in the `bin/` directory. For example:
-
-	./bin/rbd create foo --size 1000
-	./bin/rados -p foo bench 30 write
-
-To shut down the test cluster, run the following command from the `build/`
-directory:
-
-	../src/stop.sh
-
-Use the sysvinit script to start or stop individual daemons: 
-
-	./bin/init-ceph restart osd.0
-	./bin/init-ceph stop
-
-
-## Running unit tests
-
-To build and run all tests (in parallel using all processors), use `ctest`:
-
-	cd build
-	ninja
-	ctest -j$(nproc)
-
-(Note: Many targets built from src/test are not run using `ctest`.
-Targets starting with "unittest" are run in `ninja check` and thus can
-be run with `ctest`. Targets starting with "ceph_test" can not, and should
-be run by hand.)
-
-When failures occur, look in build/Testing/Temporary for logs.
-
-To build and run all tests and their dependencies without other
-unnecessary targets in Ceph:
-
-	cd build
-	ninja check -j$(nproc)
-
-To run an individual test manually, run `ctest` with -R (regex matching):
-
-	ctest -R [regex matching test name(s)]
-
-(Note: `ctest` does not build the test it's running or the dependencies needed
-to run it)
-
-To run an individual test manually and see all the tests output, run
-`ctest` with the -V (verbose) flag:
-
-	ctest -V -R [regex matching test name(s)]
-
-To run tests manually and run the jobs in parallel, run `ctest` with 
-the `-j` flag:
-
-	ctest -j [number of jobs]
-
-There are many other flags you can give `ctest` for better control
-over manual test execution. To view these options run:
-
-	man ctest
-
-
-## Building the Documentation
-
-### Prerequisites
-
-The list of package dependencies for building the documentation can be
-found in `doc_deps.deb.txt`:
-
-	sudo apt-get install `cat doc_deps.deb.txt`
-
-### Building the Documentation
-
-To build the documentation, ensure that you are in the top-level
-`/ceph` directory, and execute the build script. For example:
-
-	admin/build-doc
-
-## Reporting Issues
-
-To report an issue and view existing issues, please visit https://tracker.ceph.com/projects/ceph.
+Both migration scripts report their progress on a regular basis, and include a number of configuration options. Run them with `--help` or read their code to see what they do. Please note that these scripts were created via LLM, and therefore may have misleading or untested behavior: their core behavior was tested and works, but the code is not necessarily clean or a good building point for more complex behavior.
